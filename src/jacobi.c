@@ -26,6 +26,13 @@ int main(int argc, char **argv) {
         return 1;
     }
     int verbose = atoi(argv[4]);
+    int profile = 0;
+    if (rank == 0) {
+        const char *setting = getenv("JACOBI_PROFILE");
+        profile = setting && strcmp(setting, "1") == 0;
+    }
+    MPI_Bcast(&profile, 1, MPI_INT, 0, MPI_COMM_WORLD);
+    jacobi_profile_enable(profile);
     matrix_local *m = matrix_load_distributed(argv[1], rank, count);
     /* Il caricamento e' escluso dai tempi, setup halo e Gatherv inclusi. */
     MPI_Barrier(MPI_COMM_WORLD);
@@ -56,6 +63,7 @@ int main(int argc, char **argv) {
         free(res);
         free(t);
     }
+    jacobi_profile_report(rank, count);
     MPI_Bcast(&success, 1, MPI_INT, 0, MPI_COMM_WORLD);
     matrix_local_destroy(m);
     MPI_Finalize();

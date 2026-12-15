@@ -26,6 +26,82 @@
  */
 
 
+
+/* Tempi locali cumulativi in secondi. Nessuna collettiva di profiling nel ciclo. */
+enum { PT_SETUP, PT_PACK, PT_POST, PT_INTERNAL, PT_WAIT, PT_UNPACK,
+       PT_BOUNDARY, PT_REDUCE, PT_LOOP, PT_GATHER, PT_COUNT };
+static int profile_enabled;
+static double phase_times[PT_COUNT];
+static double profile_shape[6];
+
+void jacobi_profile_enable(int enabled)
+{
+        profile_enabled = enabled;
+        for (int i = 0; i < PT_COUNT; ++i) phase_times[i] = 0.0;
+}
+
+static double profile_now(void)
+{
+        return profile_enabled ? MPI_Wtime() : 0.0;
+}
+
+static void profile_add(int phase, double begin)
+{
+        if (profile_enabled) phase_times[phase] += MPI_Wtime() - begin;
+}
+
+/* Chiamata collettiva dopo la misura del tempo totale del solver. */
+void jacobi_profile_report(int rank, int count)
+{
+        if (!profile_enabled) return;
+        const char *names[PT_COUNT] = {"setup", "pack", "halo_post", "compute_internal",
+                "wait_halo", "unpack", "compute_boundary", "allreduce", "loop_total", "gatherv"};
+        const char *shape_names[6] = {"local_rows", "internal_rows", "boundary_rows",
+                "send_values_per_exchange", "recv_values_per_exchange", "allreduce_calls"};
+        double *all = NULL, *shapes = NULL;
+        if (rank == 0) {
+                all = malloc((size_t)count * PT_COUNT * sizeof(double));
+                shapes = malloc((size_t)count * 6 * sizeof(double));
+                if (!all || !shapes) MPI_Abort(MPI_COMM_WORLD, 1);
+        }
+        MPI_Gather(phase_times, PT_COUNT, MPI_DOUBLE, all, PT_COUNT, MPI_DOUBLE, 0, MPI_COMM_WORLD);
+        MPI_Gather(profile_shape, 6, MPI_DOUBLE, shapes, 6, MPI_DOUBLE, 0, MPI_COMM_WORLD);
+        if (rank == 0) {
+                puts("PROFILE phase min_ms mean_ms max_ms max_rank");
+                for (int j = 0; j < PT_COUNT; ++j) {
+                        double lo = all[j], hi = all[j], sum = 0.0;
+                        int slow = 0;
+                        for (int p = 0; p < count; ++p) {
+                                double value = all[p * PT_COUNT + j];
+                                if (value < lo) lo = value;
+                                if (value > hi) { hi = value; slow = p; }
+                                sum += value;
+                        }
+                        printf("PROFILE %s %.6f %.6f %.6f %d\n", names[j],
+                               lo * 1000, sum / count * 1000, hi * 1000, slow);
+                }
+                puts("PROFILE_SHAPE metric min mean max");
+                for (int j = 0; j < 6; ++j) {
+                        double lo = shapes[j], hi = shapes[j], sum = 0.0;
+                        for (int p = 0; p < count; ++p) {
+                                double v = shapes[p * 6 + j];
+                                if (v < lo) lo = v;
+                                if (v > hi) hi = v;
+                                sum += v;
+                        }
+                        printf("PROFILE_SHAPE %s %.0f %.3f %.0f\n", shape_names[j], lo, sum / count, hi);
+                }
+                for (int p = 0; p < count; ++p) {
+                        printf("PROFILE_RANK rank=%d", p);
+                        for (int j = 0; j < PT_COUNT; ++j)
+                                printf(" %s_ms=%.6f", names[j], all[p * PT_COUNT + j] * 1000);
+                        putchar('\n');
+                }
+                free(all);
+                free(shapes);
+        }
+}
+
 typedef struct
 {
         int local_rows;
@@ -208,7 +284,18 @@ jacobi_result *jacobi_parallel_mpi(matrix_local *m, bool verbose, int process_nu
         double norma = INFINITY;
         bool converged = false;
 
+        double setup_begin = profile_now();
         halo_plan *hp = build_halo_plan(m, process_num, process_count);
+        if (profile_enabled) {
+                int boundary = 0;
+                for (int row = 0; row < local_rows; ++row) boundary += hp->row_is_boundary[row];
+                profile_shape[0] = local_rows;
+                profile_shape[1] = local_rows - boundary;
+                profile_shape[2] = boundary;
+                profile_shape[3] = hp->n_send;
+                profile_shape[4] = hp->n_recv;
+                profile_shape[5] = 0;
+        }
 
         if (verbose)
         {
@@ -235,12 +322,16 @@ jacobi_result *jacobi_parallel_mpi(matrix_local *m, bool verbose, int process_nu
 
         MPI_Request halo_request;
 
+        profile_add(PT_SETUP, setup_begin);
+        double loop_begin = profile_now();
+        double phase_begin;
         while (k < MAX_ITERATIONS && !terminar)
         {
 
                 //----------------------------------------------------------
                 // 1. PACK ALONE
                 //----------------------------------------------------------
+                phase_begin = profile_now();
                 for (i = 0; i < hp->n_send; i++)
                 {
                         send_buf[i] = x0[row_start + hp->send_indices_local[i]];
@@ -249,6 +340,8 @@ jacobi_result *jacobi_parallel_mpi(matrix_local *m, bool verbose, int process_nu
                 //----------------------------------------------------------
                 // 2. AVVIO COMUNICAZIONE ALONE
                 //----------------------------------------------------------
+                profile_add(PT_PACK, phase_begin);
+                phase_begin = profile_now();
                 MPI_Ialltoallv(send_buf,
                                            hp->send_counts,
                                            hp->send_displs,
@@ -259,18 +352,22 @@ jacobi_result *jacobi_parallel_mpi(matrix_local *m, bool verbose, int process_nu
                                            MPI_DOUBLE,
                                            MPI_COMM_WORLD,
                                            &halo_request);
+                profile_add(PT_POST, phase_begin);
 
                 //----------------------------------------------------------
                 // 3. CONTROLLO NORMA ITERAZIONE PRECEDENTE
                 //----------------------------------------------------------
                 if (k > 0 && (k % CONV_CHECK_INTERVAL == 0))
                 {
+                        double reduce_begin = profile_now();
                         MPI_Allreduce(local_vars,
                                                   global_vars,
                                                   2,
                                                   MPI_DOUBLE,
                                                   MPI_SUM,
                                                   MPI_COMM_WORLD);
+                        profile_add(PT_REDUCE, reduce_begin);
+                        if (profile_enabled) profile_shape[5]++;
 
                         norma = global_vars[1] > 0.0 ? sqrt(global_vars[0] / global_vars[1])
                                 : (global_vars[0] == 0.0 ? 0.0 : INFINITY);
@@ -286,7 +383,9 @@ jacobi_result *jacobi_parallel_mpi(matrix_local *m, bool verbose, int process_nu
                                 terminar = 1;
                                 converged = isfinite(norma) && norma <= precision;
 
+                                phase_begin = profile_now();
                                 MPI_Wait(&halo_request, MPI_STATUS_IGNORE);
+                                profile_add(PT_WAIT, phase_begin);
 
                                 break;
                         }
@@ -295,6 +394,7 @@ jacobi_result *jacobi_parallel_mpi(matrix_local *m, bool verbose, int process_nu
                 //----------------------------------------------------------
                 // 4. CALCOLO RIGHE INTERNE
                 //----------------------------------------------------------
+                phase_begin = profile_now();
                 local_n1 = 0.0;
                 local_n2 = 0.0;
 
@@ -327,16 +427,22 @@ jacobi_result *jacobi_parallel_mpi(matrix_local *m, bool verbose, int process_nu
                 //----------------------------------------------------------
                 // 5. ATTENDO ALONE
                 //----------------------------------------------------------
+                profile_add(PT_INTERNAL, phase_begin);
+                phase_begin = profile_now();
                 MPI_Wait(&halo_request,
                                  MPI_STATUS_IGNORE);
+                profile_add(PT_WAIT, phase_begin);
 
                 //----------------------------------------------------------
                 // 6. AGGIORNO VALORI RICEVUTI
                 //----------------------------------------------------------
+                phase_begin = profile_now();
                 for (i = 0; i < hp->n_recv; i++)
                 {
                         x0[hp->recv_indices[i]] = recv_buf[i];
                 }
+                profile_add(PT_UNPACK, phase_begin);
+                phase_begin = profile_now();
 
                 //----------------------------------------------------------
                 // 7. CALCOLO RIGHE DI BORDO
@@ -370,6 +476,7 @@ jacobi_result *jacobi_parallel_mpi(matrix_local *m, bool verbose, int process_nu
                 //----------------------------------------------------------
                 // 8. SALVO PER ALLREDUCE ITERAZIONE SUCCESSIVA
                 //----------------------------------------------------------
+                profile_add(PT_BOUNDARY, phase_begin);
                 local_vars[0] = local_n1;
                 local_vars[1] = local_n2;
 
@@ -384,9 +491,14 @@ jacobi_result *jacobi_parallel_mpi(matrix_local *m, bool verbose, int process_nu
         }
 
 
+        profile_add(PT_LOOP, loop_begin);
+
         /* Al limite, controlla anche l’ultimo aggiornamento calcolato. */
         if (!terminar) {
+                phase_begin = profile_now();
                 MPI_Allreduce(local_vars, global_vars, 2, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
+                profile_add(PT_REDUCE, phase_begin);
+                if (profile_enabled) profile_shape[5]++;
                 norma = global_vars[1] > 0.0 ? sqrt(global_vars[0] / global_vars[1])
                         : (global_vars[0] == 0.0 ? 0.0 : INFINITY);
                 converged = isfinite(norma) && norma <= precision;
@@ -412,9 +524,11 @@ jacobi_result *jacobi_parallel_mpi(matrix_local *m, bool verbose, int process_nu
                 gathered = malloc(size * sizeof(double));
         }
 
+        phase_begin = profile_now();
         MPI_Gatherv(&x_final[row_start], local_rows, MPI_DOUBLE,
                                 gathered, row_counts, row_displs, MPI_DOUBLE,
                                 0, MPI_COMM_WORLD);
+        profile_add(PT_GATHER, phase_begin);
 
         jacobi_result *res = NULL;
         if (process_num == 0)

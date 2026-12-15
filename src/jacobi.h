@@ -15,5 +15,7 @@ typedef struct {
     double e;
     bool converged;
 } jacobi_result;
+void jacobi_profile_enable(int enabled);
+void jacobi_profile_report(int rank, int count);
 jacobi_result *jacobi_parallel_mpi(matrix_local *m, bool verbose, int rank, int count);
 #endif
