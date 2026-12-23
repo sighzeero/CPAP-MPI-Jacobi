@@ -64,6 +64,8 @@ fi
 if [[ "$DRY_RUN" -eq 0 ]]; then
 mkdir -p "$(dirname "$CAMPAIGN")"
 mkdir "$CAMPAIGN"
+# I lanci avvengono dentro RUN: hostfile e output devono restare raggiungibili.
+CAMPAIGN="$(cd "$CAMPAIGN" && pwd)"
 {
     date -u
     uname -a
