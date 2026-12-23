@@ -2,12 +2,31 @@
 set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 DRY_RUN=0
-if [[ "${1:-}" == "--dry-run" ]]; then
-    DRY_RUN=1
-    shift
-fi
-[[ "$#" -le 1 ]] || { echo "Uso: $0 [--dry-run] [matrice.mtx|nome]" >&2; exit 1; }
-REQUEST="${1:-ecology2.mtx}"
+REQUEST=ecology2.mtx
+MATRIX_SET=0
+SOLVER_ARGS=(--storage "${STORAGE:-csr}" --exchange "${EXCHANGE:-halo}"
+    --density-threshold "${DENSITY_THRESHOLD:-0.5}"
+    --remote-threshold "${REMOTE_THRESHOLD:-0.6}"
+    --peers-threshold "${PEERS_THRESHOLD:-0.75}"
+    --internal-threshold "${INTERNAL_THRESHOLD:-0.1}")
+while [[ "$#" -gt 0 ]]; do
+    case "$1" in
+        --dry-run) DRY_RUN=1; shift ;;
+        --storage|--exchange|--density-threshold|--remote-threshold|--peers-threshold|--internal-threshold|--dense-max-mb|--iterations|--warmup)
+            [[ "$#" -ge 2 ]] || { echo "Valore assente per $1" >&2; exit 1; }
+            SOLVER_ARGS+=("$1" "$2"); shift 2 ;;
+        --fixed-iterations|--check-residual|--profile)
+            SOLVER_ARGS+=("$1"); shift ;;
+        --help)
+            echo "Uso: $0 [--dry-run] [matrice.mtx|nome] [opzioni solver]"
+            echo "Esempio: $0 ecology2 --storage auto --exchange auto --density-threshold 0.4 --fixed-iterations"
+            exit 0 ;;
+        --*) echo "Opzione sconosciuta: $1" >&2; exit 1 ;;
+        *)
+            [[ "$MATRIX_SET" -eq 0 ]] || { echo 'Specificare una sola matrice' >&2; exit 1; }
+            REQUEST="$1"; MATRIX_SET=1; shift ;;
+    esac
+done
 if [[ -f "$REQUEST" ]]; then
     MATRIX="$REQUEST"
 elif [[ -f "$ROOT/$REQUEST" ]]; then
@@ -52,7 +71,7 @@ mkdir "$CAMPAIGN"
     mpicc --showme:version
     shasum -a 256 "$MATRIX" "$BIN" "$ROOT"/src/* "$ROOT/Makefile"
 } > "$CAMPAIGN/environment.txt"
-printf 'processes,repeat,nodes,hostfile,directory,map_by,bind_to\n' > "$CAMPAIGN/manifest.csv"
+printf 'processes,repeat,nodes,hostfile,directory,map_by,bind_to,solver_options\n' > "$CAMPAIGN/manifest.csv"
 fi
 for NP in 1 2 4 8 16 32 48 64; do
     BIND=core
@@ -71,7 +90,7 @@ for NP in 1 2 4 8 16 32 48 64; do
     MF="$HOSTFILE_DIR/mf_${NODES}nodes.txt"
     [[ -f "$MF" ]] || { echo "Hostfile assente: $MF" >&2; exit 1; }
     if [[ "$DRY_RUN" -eq 1 ]]; then
-        echo "MPI: $NP processi, $NODES nodi, map=$MAP, bind=$BIND"
+        echo "MPI: $NP processi, $NODES nodi, map=$MAP, bind=$BIND, solver=${SOLVER_ARGS[*]}"
         continue
     fi
     for ((REP=1; REP<=REPEATS; REP++)); do
@@ -80,10 +99,10 @@ for NP in 1 2 4 8 16 32 48 64; do
         cp "$MF" "$RUN/hostfile.txt"
         CMD=(mpirun --mca btl self,vader,openib -np "$NP" -machinefile "$RUN/hostfile.txt"
              --map-by "$MAP" --bind-to "$BIND" --report-bindings)
-        CMD+=("$BIN" "$MATRIX" M "$NP" 0)
+        CMD+=("$BIN" "$MATRIX" M "$NP" 0 "${SOLVER_ARGS[@]}")
         printf '%q ' "${CMD[@]}" > "$RUN/command.txt"
         printf '\n' >> "$RUN/command.txt"
-        printf '%s,%s,%s,%s,%s,%s,%s\n' "$NP" "$REP" "$NODES" "$MF" "p${NP}_r${REP}" "$MAP" "$BIND" >> "$CAMPAIGN/manifest.csv"
+        printf '%s,%s,%s,%s,%s,%s,%s,%s\n' "$NP" "$REP" "$NODES" "$MF" "p${NP}_r${REP}" "$MAP" "$BIND" "${SOLVER_ARGS[*]}" >> "$CAMPAIGN/manifest.csv"
         echo "MPI: $NP processi, $NODES nodi, map=$MAP, bind=$BIND, ripetizione $REP/$REPEATS"
         (cd "$RUN"; "${CMD[@]}" 2>&1 | tee run.log)
     done

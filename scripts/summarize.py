@@ -23,7 +23,7 @@ converged = {}
 configurations = {}
 for run in runs:
     p = int(run['processes'])
-    config = (run.get('nodes', ''), run.get('map_by', ''), run.get('bind_to', ''))
+    config = (run.get('nodes', ''), run.get('map_by', ''), run.get('bind_to', ''), run.get('solver_options', ''))
     if p in configurations and configurations[p] != config:
         raise SystemExit('Configurazioni diverse per {0} processi: non aggregare le misure.'.format(p))
     configurations[p] = config
@@ -45,7 +45,7 @@ path = os.path.join(campaign, 'summary.csv')
 output = open(path, 'wb') if sys.version_info[0] == 2 else open(path, 'w', newline='')
 with output as f:
     writer = csv.writer(f)
-    writer.writerow(['processes', 'repeats', 'median_ms', 'min_ms', 'max_ms', 'speedup', 'efficiency', 'min_iterations', 'max_iterations', 'converged_runs', 'nodes', 'map_by', 'bind_to'])
+    writer.writerow(['processes', 'repeats', 'median_ms', 'min_ms', 'max_ms', 'speedup', 'efficiency', 'min_iterations', 'max_iterations', 'converged_runs', 'nodes', 'map_by', 'bind_to', 'solver_options'])
     for p, values in sorted(times.items()):
         elapsed = median(values)
         speedup = base / elapsed

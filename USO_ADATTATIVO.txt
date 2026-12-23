@@ -1,0 +1,212 @@
+JACOBI: SCELTA DEL FORMATO E DELLA COMUNICAZIONE
+
+Compilazione, dalla directory del progetto:
+    make
+
+Le opzioni precedenti continuano a funzionare: senza nuove opzioni vengono usati
+CSR e halo. Le soglie iniziali sono provvisorie, NON misurate sul cluster.
+
+MODALITA FORZATE
+
+Esempio a 16 processi su quattro nodi (filesystem condiviso):
+    mpirun --mca btl self,vader,openib \
+      -machinefile machinefiles/mf_4nodes.txt -np 16 \
+      --map-by ppr:2:socket --bind-to core \
+      ./src/jacobi_mpi_bin ./big/test10.mtx M 16 0 \
+      --storage csr --exchange halo \
+      --iterations 10000 --fixed-iterations --warmup 20 --check-residual
+
+Sostituire --storage con csr/dense/auto e --exchange con halo/allgatherv/auto.
+Le quattro combinazioni forzate sono tutte disponibili. Il piccolo test10 serve
+solo a verificare il funzionamento: per misurare prestazioni usare input grandi.
+
+CSR memorizza valori non nulli fuori diagonale, indici di colonna e offset delle
+righe locali. Dense memorizza un blocco contiguo row-major di righe locali x N
+double. La diagonale resta separata in entrambe le rappresentazioni; nel buffer
+denso e' zero. La conversione libera gli array CSR. Il kernel denso e' un ciclo
+C contiguo, senza BLAS: confrontiamo queste implementazioni, non il miglior
+solver denso disponibile.
+
+Halo scambia solo i valori richiesti dal piano tramite MPI_Ialltoallv e calcola
+le righe interne durante lo scambio. Allgatherv ricostruisce il vettore corrente
+su ogni processo a ogni iterazione, poi calcola tutte le righe locali. Questa
+versione usa MPI_Allgatherv bloccante. La partizione delle righe, il sistema e il
+criterio di controllo rimangono identici tra le alternative.
+
+REGOLA AUTO E SOGLIE MODIFICABILI
+
+La decisione si prende una volta dopo il caricamento/analisi delle dipendenze.
+Tutti i rank concordano lo stesso formato e la stessa collettiva:
+  d = numero globale di elementi non nulli / N^2, diagonale inclusa;
+  R = massimo tra i rank della frazione di componenti remote necessarie
+      rispetto alle componenti esterne al proprio blocco di righe;
+  P = massimo della frazione di altri rank con cui si scambiano dati;
+  I = frazione globale di righe che richiedono esclusivamente valori locali.
+I rank senza righe contribuiscono zero a R e P.
+
+Dense se d >= D e il limite di memoria e' rispettato su tutti i rank.
+Allgatherv, con piu di un processo, se R >= R0 oppure (P >= P0 e I <= I0).
+Altrimenti CSR oppure halo, rispettivamente. Le scelte sono indipendenti.
+
+Opzioni e valori iniziali:
+  --density-threshold 0.50
+  --remote-threshold 0.60
+  --peers-threshold 0.75
+  --internal-threshold 0.10
+  --dense-max-mb 1024
+
+Le soglie rappresentano frazioni. Il valore 1.01 disabilita un confronto >=;
+-0.01 disabilita il confronto <= di I. Il limite denso e' in MiB PER RANK,
+non per nodo: bisogna considerare anche il numero di rank per nodo, gli altri
+buffer e il picco di memoria della conversione. Auto ripiega su CSR se il limite
+e' superato; dense forzato interrompe con errore prima dell'allocazione.
+Non forzare Ecology2 in formato denso senza prima stimare la memoria richiesta.
+
+Per cambiare i default nel sorgente: src/options.h.
+Per controllare analisi/scelta senza allocare dense ne eseguire iterazioni:
+    mpirun -np 2 ./src/jacobi_mpi_bin big/test10.mtx M 2 0 \
+      --storage auto --exchange auto --analyze-only
+
+SCRIPT DELLE ESECUZIONI STANDARD
+
+    bash scripts/run_experiments_MPI.sh ecology2 --dry-run \
+      --storage auto --exchange auto --density-threshold 0.45
+    REPEATS=3 bash scripts/run_experiments_MPI.sh ecology2 \
+      --storage auto --exchange auto --density-threshold 0.45 \
+      --remote-threshold 0.7 --fixed-iterations --iterations 10000
+
+Accetta anche STORAGE, EXCHANGE, DENSITY_THRESHOLD, REMOTE_THRESHOLD,
+PEERS_THRESHOLD, INTERNAL_THRESHOLD come variabili d'ambiente. Le opzioni CLI
+prevalgono. Le configurazioni 1..64 processi dello script restano quelle delle
+campagne precedenti. Il JSON con soglie PER CONFIGURAZIONE viene letto dallo
+script di calibrazione sotto; lo script standard usa le soglie CLI/ambiente.
+
+CALIBRAZIONE SUL CLUSTER
+
+Usare directory di output nuove. I comandi Python funzionano con Python 2.7 e 3;
+su un computer che ha solo python3 usare python3 e PYTHON=python3 negli script.
+
+1. Generare una famiglia di input con densita e distribuzioni diverse:
+    python scripts/generate_calibration.py --sizes 1024,2048 \
+      --densities 0.02,0.10,0.40,0.80,1.0 --patterns band,random,block \
+      --seed 1 --output big/calibration_train
+
+Il generatore scrive Matrix Market coordinate simmetriche: -1 fuori diagonale,
+diagonale uguale al grado della riga + 1. A e' simmetrica, definita positiva e
+strettamente dominante; b=A*1=1, quindi la soluzione esatta e' il vettore di uno.
+Non si impone la stessa velocita di convergenza di Ecology2: il benchmark usa
+iterazioni fisse. La densita richiesta e' fuori diagonale; quella effettiva,
+usata dal solver, viene riportata in matrices.json. Band e block la approssimano.
+Band crea una fascia vicino alla diagonale, block blocchi disgiunti, random
+collegamenti distribuiti. Con densita 1 i pattern producono la stessa matrice:
+il riepilogo raggruppa input con hash identico e non li pesa come casi distinti.
+Il seed cambia il pattern random; per validare band/block cambiare anche ordine
+o densita. La generazione richiede O(N^2) visite e spazio O(N) in memoria,
+oltre al file prodotto: iniziare con dimensioni piccole per verificare la pipeline.
+
+2. Confrontare TUTTE le combinazioni, tenendo fissa la collocazione dei rank:
+    bash scripts/run_calibration_MPI.sh --matrix-dir big/calibration_train \
+      --iterations 2000 --warmup 20 --repeats 3 --dry-run
+
+Togliere --dry-run e aggiungere --output results/calibration_train per eseguire.
+Le configurazioni predefinite riprendono le campagne precedenti:
+  1 processo:  1 nodo,  slot
+  2 processi:  2 nodi,  ppr:1:node
+  4 processi:  4 nodi,  ppr:1:node
+  8 processi:  4 nodi,  ppr:1:socket
+ 16 processi:  4 nodi,  ppr:2:socket
+ 32 processi:  2 nodi,  ppr:8:socket
+ 48 processi:  3 nodi,  ppr:8:socket
+ 64 processi:  4 nodi,  ppr:8:socket
+--configs permette di scegliere un sottoinsieme, ad esempio
+--configs '16:4:ppr:2:socket'. --dry-run mostra il numero di lanci.
+
+Il timeout default e' 900 secondi PER LANCIO, modificabile con --timeout.
+L'ordine delle quattro modalita ruota casualmente, con seed riproducibile.
+Dopo il warmup i vettori vengono azzerati: tutte le alternative eseguono lo
+stesso numero di passi dallo stesso punto iniziale. Si controllano iterazioni,
+numeri finiti e coerenza del residuo; mancata convergenza non invalida il tempo.
+Le prove fallite sono marcate ed escluse; dense viene saltato se oltre memoria.
+Scegliere una durata sufficiente a rendere piccolo il rumore di avvio e ripetere
+senza altri carichi sul cluster. I valori 2000/20/3 sono un punto di partenza.
+Evitare di ricavare soglie da esecuzioni di pochi millisecondi.
+
+Si conservano raw.csv, comandi, hostfile, log, versione MPI, hash e snapshot dei
+sorgenti/binario. La cartella results deve essere accessibile dagli altri nodi.
+Per i timer dettagliati aggiungere --profile, in una campagna separata: il loro
+costo puo cambiare la misura e non va mescolato con prove non profilate.
+
+3. Ricavare le soglie dai tempi delle alternative forzate:
+    python scripts/tune_thresholds.py results/calibration_train \
+      --metric elapsed_ms --margin 0.03
+
+Output: thresholds.json, thresholds_modes.csv (mediane di tutte le alternative)
+e thresholds_comparison.csv (scelta della regola, miglior alternativa e rapporto
+fra i tempi). Lo script stampa anche il rallentamento geometrico e il peggiore
+rispetto alla migliore combinazione osservata per ciascun problema.
+
+Per default si stimano D e R0, mantenendo P0=0.75 e I0=0.10. Per stimare anche
+queste ultime soglie aggiungere --search-context; servono piu casi per evitare
+che la regola si adatti solo ai dati di calibrazione. --margin tratta piccoli
+vantaggi entro il 3% come equivalenti durante la ricerca, senza considerarli
+una prova statistica. Non si presume che una soglia separi perfettamente i casi:
+le due decisioni possono interagire; i rallentamenti nel CSV mostrano i limiti
+della regola. Occorre ampliare la famiglia di matrici vicino ai cambi di scelta.
+
+--metric iteration_ms calibra il solo ciclo iterativo. elapsed_ms include setup,
+conversione, ciclo, raccolta finale e pulizia; esclude lettura file, warmup,
+residuo e report dei timer. Non e' il tempo end-to-end del comando mpirun.
+Le soglie dipendono anche dal numero di iterazioni, dalla dimensione, dal cluster,
+dalla collocazione e dalla versione MPI: nessun valore e' universale.
+
+4. Validare su input indipendenti, mantenendo configurazioni e durata:
+    python scripts/generate_calibration.py --sizes 1536,2560 \
+      --densities 0.05,0.25,0.60,1.0 --patterns band,random,block \
+      --seed 2 --output big/calibration_validation
+    bash scripts/run_calibration_MPI.sh --matrix-dir big/calibration_validation \
+      --iterations 2000 --warmup 20 --repeats 3 \
+      --output results/calibration_validation
+    python scripts/tune_thresholds.py results/calibration_validation \
+      --apply results/calibration_train/thresholds.json
+
+Non rifare il fitting sulla validazione. --apply confronta le scelte previste
+con i tempi forzati dei nuovi input. Misurare poi auto davvero, per confermare:
+    bash scripts/run_calibration_MPI.sh --matrix-dir big/calibration_validation \
+      --storage auto --exchange auto \
+      --thresholds-file results/calibration_train/thresholds.json \
+      --iterations 2000 --warmup 20 --repeats 3 \
+      --output results/calibration_auto
+
+Con --thresholds-file ogni configurazione riceve le sue soglie. Le opzioni
+--density-threshold ecc. e le omonime variabili d'ambiente MAIUSCOLE prevalgono
+sul JSON. Per cambiare una sola scelta si puo usare, ad esempio,
+--storage csr --exchange auto. Anche Ecology2 e la matrice full 3000 si possono
+passare come percorsi allo script, mantenendo lo stesso numero di iterazioni.
+
+LETTURA DEI LOG
+
+ANALYSIS: statistiche strutturali. SELECTION: formato/scambio effettivi e soglie.
+processes=... elapsed_ms=...: tempo solver, stessa metrica di raw.csv.
+BENCH: setup_ms, iteration_ms, warmup_ms e wall_ms (quest'ultimo include warmup).
+RESIDUAL: norma globale ||Ax-b|| / ||b|| fuori dalla misura; non e' lo stesso
+indicatore del relative_update usato per il controllo della convergenza.
+PROFILE: pack, halo_post, compute_internal, wait_halo, unpack, compute_boundary,
+allgatherv, allreduce, gatherv, setup, loop_total. Con Allgatherv il tempo
+di TUTTO il calcolo locale sta in compute_boundary; compute_internal e
+wait_halo sono zero. send_values/recv_values rappresentano valori logici, non
+traffico fisico misurato sulla rete. I massimi di fasi diverse possono provenire
+da rank diversi: non sommarli per ricostruire il massimo del tempo complessivo.
+
+L'analisi iniziale costruisce il piano delle dipendenze anche quando si forza
+Allgatherv, per misurare gli stessi indicatori nelle quattro alternative. Questo
+costo e' incluso nel setup; il loop Allgatherv non usa gli scambi halo.
+
+TEST DI CORRETTEZZA
+    make test PYTHON=python
+    make test-adaptive PYTHON=python
+    make test-calibration PYTHON=python
+
+Eseguire su un nodo con MPI e almeno quattro slot disponibili. I test confrontano
+soluzioni/residui delle quattro combinazioni, modalita auto, warmup, iterazioni
+fisse, rank senza righe, formato simmetrico e protezione della memoria. Il limite
+delle prove locali e' 45 secondi per lancio. Non sono necessarie librerie BLAS.

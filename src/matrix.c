@@ -1,5 +1,7 @@
 #include <mpi.h>
 #include <limits.h>
+#include <stdint.h>
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <stdbool.h>
@@ -37,6 +39,7 @@ typedef struct
 
 void matrix_local_destroy(matrix_local *m)
 {
+    free(m->dense);
     free(m->row_ptr);
     free(m->col_idx);
     free(m->values);
@@ -104,11 +107,15 @@ static void parse_mm_header(FILE *file, long *size, long *count,
         {
             if (strncmp(line, "%%MatrixMarket", 14) == 0)
             {
-                if (strstr(line, "symmetric") != NULL ||
-                    strstr(line, "hermitian") != NULL)
-                {
-                    *is_symmetric = true;
+                char object[32], format[32], field[32], symmetry[32];
+                if (sscanf(line, "%%%%MatrixMarket %31s %31s %31s %31s", object, format, field, symmetry) != 4 ||
+                    strcmp(object, "matrix") || strcmp(format, "coordinate") ||
+                    (strcmp(field, "real") && strcmp(field, "integer")) ||
+                    (strcmp(symmetry, "general") && strcmp(symmetry, "symmetric"))) {
+                    fprintf(stderr, "Supportati Matrix Market coordinate real/integer general/symmetric\n");
+                    MPI_Abort(MPI_COMM_WORLD, 1);
                 }
+                *is_symmetric = !strcmp(symmetry, "symmetric");
             }
         }
     } while (line[0] == '%');
@@ -144,7 +151,7 @@ static void parse_mm_header(FILE *file, long *size, long *count,
  * che finiranno in ciascuna riga globale.
  */
 static void parse_chunk(const char *filename, long chunk_start, long chunk_end,
-                        long data_offset, bool is_symmetric,
+                        long data_offset, bool is_symmetric, long matrix_size,
                         triplet_buf *tb, int *local_row_count)
 {
 
@@ -183,6 +190,11 @@ static void parse_chunk(const char *filename, long chunk_start, long chunk_end,
             continue;
         row--;
         col--;
+        if (row < 0 || col < 0 || row >= matrix_size || col >= matrix_size || !isfinite(val)) {
+            fprintf(stderr, "Indice o valore Matrix Market non valido\n");
+            MPI_Abort(MPI_COMM_WORLD, 1);
+        }
+        if (val == 0.0) continue;
 
         if (row == col)
         {
@@ -244,7 +256,7 @@ matrix_local *matrix_load_distributed(char *filename, int process_num, int proce
     triplet_buf_init(&tb, estimated);
 
     int *local_row_count = calloc(size, sizeof(int));
-    parse_chunk(filename, chunk_start, chunk_end, data_offset, is_symmetric,
+    parse_chunk(filename, chunk_start, chunk_end, data_offset, is_symmetric, size,
                 &tb, local_row_count);
 
     //--------------------------------------------------------------
@@ -270,6 +282,10 @@ matrix_local *matrix_load_distributed(char *filename, int process_num, int proce
     for (int t = 1; t < process_count; t++)
     {
         double target = (weight_tot * t) / process_count;
+        if (weight_tot == 0) {
+            proc_row_start[t] = (int)(((long long)size * t) / process_count);
+            continue;
+        }
         int lo = proc_row_start[t - 1], hi = (int)size;
         while (lo < hi)
         {
@@ -475,6 +491,7 @@ matrix_local *matrix_load_distributed(char *filename, int process_num, int proce
 
     free(filename_b);
     matrix_local *ml = malloc(sizeof(matrix_local));
+    ml->dense = NULL;
     ml->size = size;
     ml->row_start = row_start;
     ml->row_end = row_end;
@@ -487,4 +504,29 @@ matrix_local *matrix_load_distributed(char *filename, int process_num, int proce
     ml->process_count = process_count;
 
     return ml;
+}
+
+/* SIZE_MAX segnala che l'allocazione non e' rappresentabile da size_t. */
+size_t matrix_dense_bytes(const matrix_local *m)
+{
+    size_t rows = (size_t)(m->row_end - m->row_start + 1);
+    if (m->size && rows > SIZE_MAX / m->size / sizeof(double)) return SIZE_MAX;
+    return rows * m->size * sizeof(double);
+}
+
+void matrix_local_to_dense(matrix_local *m)
+{
+    size_t bytes = matrix_dense_bytes(m);
+    if (bytes == SIZE_MAX) MPI_Abort(MPI_COMM_WORLD, 1);
+    m->dense = calloc(bytes ? bytes : sizeof(double), 1);
+    if (!m->dense) {
+        fprintf(stderr, "Allocazione dense fallita: %zu byte locali\n", bytes);
+        MPI_Abort(MPI_COMM_WORLD, 1);
+    }
+    int rows = m->row_end - m->row_start + 1;
+    for (int i = 0; i < rows; ++i)
+        for (int k = m->row_ptr[i]; k < m->row_ptr[i + 1]; ++k)
+            m->dense[(size_t)i * m->size + m->col_idx[k]] += m->values[k];
+    free(m->row_ptr); free(m->col_idx); free(m->values);
+    m->row_ptr = NULL; m->col_idx = NULL; m->values = NULL;
 }

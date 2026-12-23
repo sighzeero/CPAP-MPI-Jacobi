@@ -3,33 +3,19 @@
 #include <math.h>
 #include <stdbool.h>
 #include <stdlib.h>
+#include <string.h>
+#include <stdint.h>
 #include "matrix.h"
 #include "jacobi.h"
-/*
- * Jacobi distribuito su una matrice CSR locale.
- *
- * Il piano halo viene costruito una volta analizzando le colonne esterne
- * al blocco di righe del processo. Gli indici sono ordinati, deduplicati
- * e raggruppati per proprietario. MPI_Alltoall scambia i conteggi delle
- * richieste; MPI_Alltoallv comunica gli indici dei valori da fornire.
- * Il piano identifica anche le righe che dipendono da componenti remote.
- *
- * Ogni iterazione avvia lo scambio dei valori con MPI_Ialltoallv e calcola
- * le righe interne. Dopo MPI_Wait, i valori ricevuti vengono inseriti nel
- * vettore di lettura e si calcolano le righe di confine. Due buffer si
- * scambiano di ruolo al termine di ciascuna iterazione.
- *
- * A intervalli definiti da CONV_CHECK_INTERVAL, MPI_Allreduce combina
- * le somme dei quadrati accumulate nell'iterazione precedente per il
- * controllo dell'errore relativo. MPI_Gatherv raccoglie infine la
- * soluzione completa sul processo 0.
+/* Jacobi distribuito: rappresentazione CSR/densa e scambio halo/Allgatherv.
+ * La scelta della comunicazione e' comune a tutti i rank. Il caricamento
+ * iniziale e l'analisi delle dipendenze usano CSR; la conversione in denso
+ * avviene una sola volta e libera i valori e gli indici CSR.
  */
-
-
 
 /* Tempi locali cumulativi in secondi. Nessuna collettiva di profiling nel ciclo. */
 enum { PT_SETUP, PT_PACK, PT_POST, PT_INTERNAL, PT_WAIT, PT_UNPACK,
-       PT_BOUNDARY, PT_REDUCE, PT_LOOP, PT_GATHER, PT_COUNT };
+       PT_BOUNDARY, PT_REDUCE, PT_LOOP, PT_GATHER, PT_ALLGATHER, PT_COUNT };
 static int profile_enabled;
 static double phase_times[PT_COUNT];
 static double profile_shape[6];
@@ -55,7 +41,7 @@ void jacobi_profile_report(int rank, int count)
 {
         if (!profile_enabled) return;
         const char *names[PT_COUNT] = {"setup", "pack", "halo_post", "compute_internal",
-                "wait_halo", "unpack", "compute_boundary", "allreduce", "loop_total", "gatherv"};
+                "wait_halo", "unpack", "compute_boundary", "allreduce", "loop_total", "gatherv", "allgatherv"};
         const char *shape_names[6] = {"local_rows", "internal_rows", "boundary_rows",
                 "send_values_per_exchange", "recv_values_per_exchange", "allreduce_calls"};
         double *all = NULL, *shapes = NULL;
@@ -266,287 +252,275 @@ static void halo_plan_destroy(halo_plan *hp)
         free(hp);
 }
 
-jacobi_result *jacobi_parallel_mpi(matrix_local *m, bool verbose, int process_num, int process_count)
+
+static solver_options configuration;
+static double execution_times[4]; /* totale misurato, setup, iterazioni, warmup */
+
+void jacobi_solver_configure(const solver_options *options)
 {
-        int size = (int)m->size;
-        int row_start = m->row_start;
-        int row_end = m->row_end;
-        int local_rows = row_end - row_start + 1;
+        configuration = *options;
+}
 
-        int *row_ptr = m->row_ptr;
-        int *col_idx = m->col_idx;
-        double *values = m->values;
-        double *inv_diag = m->inv_diag;
-        double *b = m->b;
-        int *proc_row_start = m->proc_row_start;
+void jacobi_solver_times(double times[4])
+{
+        memcpy(times, execution_times, sizeof(execution_times));
+}
 
-        int i, k = 0, terminar = 0;
-        double norma = INFINITY;
-        bool converged = false;
+static void *checked_calloc(size_t count, size_t width)
+{
+        if (width && count > SIZE_MAX / width) MPI_Abort(MPI_COMM_WORLD, 1);
+        void *ptr = calloc(count ? count : 1, width);
+        if (!ptr) { fprintf(stderr, "Memoria solver insufficiente\n"); MPI_Abort(MPI_COMM_WORLD, 1); }
+        return ptr;
+}
 
-        double setup_begin = profile_now();
-        halo_plan *hp = build_halo_plan(m, process_num, process_count);
+/* boundary: -1 per tutte le righe, 0 interne, 1 di confine. */
+static void compute_rows(matrix_local *m, const halo_plan *hp, int boundary,
+                         const double *old, double *next, double sums[2])
+{
+        int rows = m->row_end - m->row_start + 1;
+        if (m->dense) {
+                for (int i = 0; i < rows; ++i) {
+                        if (boundary >= 0 && hp->row_is_boundary[i] != boundary) continue;
+                        const double *row = m->dense + (size_t)i * m->size;
+                        double sum = 0.0;
+                        /* La diagonale del buffer denso e' zero. */
+                        for (unsigned int j = 0; j < m->size; ++j) sum += row[j] * old[j];
+                        int gi = m->row_start + i;
+                        double value = (m->b[i] - sum) * m->inv_diag[i];
+                        next[gi] = value;
+                        double diff = value - old[gi];
+                        sums[0] += diff * diff;
+                        sums[1] += value * value;
+                }
+        } else {
+                for (int i = 0; i < rows; ++i) {
+                        if (boundary >= 0 && hp->row_is_boundary[i] != boundary) continue;
+                        double sum = 0.0;
+                        for (int j = m->row_ptr[i]; j < m->row_ptr[i + 1]; ++j)
+                                sum += m->values[j] * old[m->col_idx[j]];
+                        int gi = m->row_start + i;
+                        double value = (m->b[i] - sum) * m->inv_diag[i];
+                        next[gi] = value;
+                        double diff = value - old[gi];
+                        sums[0] += diff * diff;
+                        sums[1] += value * value;
+                }
+        }
+}
+
+static double relative_update(const double sums[2])
+{
+        if (!isfinite(sums[0]) || !isfinite(sums[1])) return INFINITY;
+        return sums[1] > 0 ? sqrt(sums[0] / sums[1]) : (sums[0] == 0 ? 0 : INFINITY);
+}
+
+/* Se deve fermarsi, completa comunque la richiesta MPI prima di ritornare. */
+static int step(matrix_local *m, halo_plan *hp, int use_allgather,
+                int *counts, int *displs, double *old, double *next,
+                double *send, double *recv, double local[2], int check,
+                int fixed, double *norm, int *failed)
+{
+        MPI_Request request = MPI_REQUEST_NULL;
+        double begin;
+        if (use_allgather) {
+                begin = profile_now();
+                MPI_Allgatherv(MPI_IN_PLACE, 0, MPI_DOUBLE, old, counts, displs,
+                               MPI_DOUBLE, MPI_COMM_WORLD);
+                profile_add(PT_ALLGATHER, begin);
+        } else {
+                begin = profile_now();
+                for (int i = 0; i < hp->n_send; ++i)
+                        send[i] = old[m->row_start + hp->send_indices_local[i]];
+                profile_add(PT_PACK, begin);
+                begin = profile_now();
+                MPI_Ialltoallv(send, hp->send_counts, hp->send_displs, MPI_DOUBLE,
+                               recv, hp->recv_counts, hp->recv_displs, MPI_DOUBLE,
+                               MPI_COMM_WORLD, &request);
+                profile_add(PT_POST, begin);
+        }
+        if (check) {
+                double global[2];
+                begin = profile_now();
+                MPI_Allreduce(local, global, 2, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
+                profile_add(PT_REDUCE, begin);
+                if (profile_enabled) profile_shape[5]++;
+                *norm = relative_update(global);
+                *failed = !isfinite(*norm);
+                if (*failed || (!fixed && *norm <= precision)) {
+                        if (!use_allgather) {
+                                begin = profile_now();
+                                MPI_Wait(&request, MPI_STATUS_IGNORE);
+                                profile_add(PT_WAIT, begin);
+                        }
+                        return 1;
+                }
+        }
+        local[0] = local[1] = 0.0;
+        if (use_allgather) {
+                begin = profile_now();
+                compute_rows(m, hp, -1, old, next, local);
+                profile_add(PT_BOUNDARY, begin);
+        } else {
+                begin = profile_now();
+                compute_rows(m, hp, 0, old, next, local);
+                profile_add(PT_INTERNAL, begin);
+                begin = profile_now();
+                MPI_Wait(&request, MPI_STATUS_IGNORE);
+                profile_add(PT_WAIT, begin);
+                begin = profile_now();
+                for (int i = 0; i < hp->n_recv; ++i) old[hp->recv_indices[i]] = recv[i];
+                profile_add(PT_UNPACK, begin);
+                begin = profile_now();
+                compute_rows(m, hp, 1, old, next, local);
+                profile_add(PT_BOUNDARY, begin);
+        }
+        return 0;
+}
+
+jacobi_result *jacobi_parallel_mpi(matrix_local *m, bool verbose, int rank, int count)
+{
+        double setup_begin = MPI_Wtime();
+        int rows = m->row_end - m->row_start + 1;
+        halo_plan *hp = build_halo_plan(m, rank, count);
+        int internal = 0, partners = 0;
+        for (int i = 0; i < rows; ++i) internal += !hp->row_is_boundary[i];
+        for (int p = 0; p < count; ++p) partners += hp->recv_counts[p] > 0 || hp->send_counts[p] > 0;
+        double remote = rows > 0 && m->size > (unsigned int)rows ? (double)hp->n_recv / (m->size - rows) : 0;
+        double peer_fraction = count > 1 && rows > 0 ? (double)partners / (count - 1) : 0;
+        size_t bytes = matrix_dense_bytes(m);
+        double local[6] = {m->row_ptr[rows] + (double)rows, internal,
+                          hp->n_send, hp->n_recv, (double)rows * m->size, (double)bytes};
+        double totals[6], ratios[2] = {remote, peer_fraction}, maxima[2];
+        MPI_Allreduce(local, totals, 6, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
+        MPI_Allreduce(ratios, maxima, 2, MPI_DOUBLE, MPI_MAX, MPI_COMM_WORLD);
+        double density = totals[0] / ((double)m->size * m->size);
+        double internal_fraction = totals[1] / m->size;
+        int feasible = bytes != SIZE_MAX && (double)bytes <= configuration.dense_max_mb * 1024 * 1024;
+        int all_feasible;
+        MPI_Allreduce(&feasible, &all_feasible, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
+        int dense = configuration.storage == STORAGE_DENSE ||
+                    (configuration.storage == STORAGE_AUTO && density >= configuration.density_threshold && all_feasible);
+        int gather = configuration.exchange == EXCHANGE_ALLGATHERV ||
+                     (configuration.exchange == EXCHANGE_AUTO && count > 1 &&
+                      (maxima[0] >= configuration.remote_threshold ||
+                       (maxima[1] >= configuration.peers_threshold && internal_fraction <= configuration.internal_threshold)));
+        if (rank == 0) {
+                printf("ANALYSIS density=%.12g remote_max=%.12g peers_max=%.12g internal_fraction=%.12g "
+                       "send_values_total=%.0f recv_values_total=%.0f dense_feasible=%d\n",
+                       density, maxima[0], maxima[1], internal_fraction, totals[2], totals[3], all_feasible);
+                printf("SELECTION storage=%s exchange=%s density_threshold=%.12g remote_threshold=%.12g "
+                       "peers_threshold=%.12g internal_threshold=%.12g dense_max_mb=%.12g\n",
+                       dense ? "dense" : "csr", gather ? "allgatherv" : "halo", configuration.density_threshold,
+                       configuration.remote_threshold, configuration.peers_threshold, configuration.internal_threshold,
+                       configuration.dense_max_mb);
+        }
+        if (configuration.analyze_only) {
+                halo_plan_destroy(hp);
+                memset(execution_times, 0, sizeof(execution_times));
+                return NULL;
+        }
+        if (dense && !all_feasible) {
+                if (rank == 0) fprintf(stderr, "Formato denso oltre --dense-max-mb su almeno un rank; nessuna allocazione effettuata.\n");
+                MPI_Abort(MPI_COMM_WORLD, 1);
+        }
+        if (dense) matrix_local_to_dense(m);
+        if (verbose) printf("[rank %d] rows=%d internal=%d recv=%d send=%d storage=%s exchange=%s\n",
+                            rank, rows, internal, hp->n_recv, hp->n_send, dense ? "dense" : "csr", gather ? "allgatherv" : "halo");
+        int *counts = checked_calloc(count, sizeof(int));
+        int *displs = checked_calloc(count, sizeof(int));
+        for (int p = 0; p < count; ++p) {
+                counts[p] = m->proc_row_start[p + 1] - m->proc_row_start[p];
+                displs[p] = m->proc_row_start[p];
+        }
+        double *xa = checked_calloc(m->size, sizeof(double));
+        double *xb = checked_calloc(m->size, sizeof(double));
+        double *send = checked_calloc(gather ? 1 : hp->n_send, sizeof(double));
+        double *recv = checked_calloc(gather ? 1 : hp->n_recv, sizeof(double));
+        double *old = xa, *next = xb;
+        execution_times[1] = MPI_Wtime() - setup_begin;
+        int saved_profile = profile_enabled;
+        profile_enabled = 0;
+        double warm_begin = MPI_Wtime();
+        double sums[2] = {0, 0}, norm = INFINITY;
+        int failed = 0;
+        for (int k = 0; k < configuration.warmup; ++k) {
+                step(m, hp, gather, counts, displs, old, next, send, recv, sums, 0, 1, &norm, &failed);
+                double *tmp = old; old = next; next = tmp;
+        }
+        if (configuration.warmup) {
+                memset(xa, 0, m->size * sizeof(double));
+                memset(xb, 0, m->size * sizeof(double));
+                MPI_Barrier(MPI_COMM_WORLD);
+        }
+        old = xa; next = xb; sums[0] = sums[1] = 0; norm = INFINITY;
+        execution_times[3] = configuration.warmup ? MPI_Wtime() - warm_begin : 0;
+        profile_enabled = saved_profile;
         if (profile_enabled) {
-                int boundary = 0;
-                for (int row = 0; row < local_rows; ++row) boundary += hp->row_is_boundary[row];
-                profile_shape[0] = local_rows;
-                profile_shape[1] = local_rows - boundary;
-                profile_shape[2] = boundary;
-                profile_shape[3] = hp->n_send;
-                profile_shape[4] = hp->n_recv;
+                phase_times[PT_SETUP] = execution_times[1];
+                profile_shape[0] = rows; profile_shape[1] = internal; profile_shape[2] = rows - internal;
+                profile_shape[3] = gather ? (double)rows * (count - 1) : hp->n_send;
+                profile_shape[4] = gather ? (double)m->size - rows : hp->n_recv;
                 profile_shape[5] = 0;
         }
-
-        if (verbose)
-        {
-                printf("[rank %d] halo: %d valori da ricevere, %d valori da inviare (righe locali = %d)\n",
-                           process_num, hp->n_recv, hp->n_send, local_rows);
+        double loop_begin = MPI_Wtime();
+        int k = 0;
+        while (k < configuration.iterations) {
+                int check = k > 0 && k % CONV_CHECK_INTERVAL == 0;
+                if (step(m, hp, gather, counts, displs, old, next, send, recv, sums,
+                         check, configuration.fixed_iterations, &norm, &failed)) break;
+                double *tmp = old; old = next; next = tmp;
+                ++k;
+                if (verbose && rank == 0 && check) printf("k=%d relative_update=%.12g\n", k, norm);
         }
-
-        double *xa = malloc(size * sizeof(double));
-        double *xb = malloc(size * sizeof(double));
-        for (i = 0; i < size; i++)
-                xa[i] = 0.0;
-
-        double *x0 = xa;
-        double *x = xb;
-
-        double *send_buf = malloc((hp->n_send > 0 ? hp->n_send : 1) * sizeof(double));
-        double *recv_buf = malloc((hp->n_recv > 0 ? hp->n_recv : 1) * sizeof(double));
-
-        double local_n1 = 0.0;
-        double local_n2 = 0.0;
-
-        double local_vars[2];
-        double global_vars[2];
-
-        MPI_Request halo_request;
-
-        profile_add(PT_SETUP, setup_begin);
-        double loop_begin = profile_now();
-        double phase_begin;
-        while (k < MAX_ITERATIONS && !terminar)
-        {
-
-                //----------------------------------------------------------
-                // 1. PACK ALONE
-                //----------------------------------------------------------
-                phase_begin = profile_now();
-                for (i = 0; i < hp->n_send; i++)
-                {
-                        send_buf[i] = x0[row_start + hp->send_indices_local[i]];
-                }
-
-                //----------------------------------------------------------
-                // 2. AVVIO COMUNICAZIONE ALONE
-                //----------------------------------------------------------
-                profile_add(PT_PACK, phase_begin);
-                phase_begin = profile_now();
-                MPI_Ialltoallv(send_buf,
-                                           hp->send_counts,
-                                           hp->send_displs,
-                                           MPI_DOUBLE,
-                                           recv_buf,
-                                           hp->recv_counts,
-                                           hp->recv_displs,
-                                           MPI_DOUBLE,
-                                           MPI_COMM_WORLD,
-                                           &halo_request);
-                profile_add(PT_POST, phase_begin);
-
-                //----------------------------------------------------------
-                // 3. CONTROLLO NORMA ITERAZIONE PRECEDENTE
-                //----------------------------------------------------------
-                if (k > 0 && (k % CONV_CHECK_INTERVAL == 0))
-                {
-                        double reduce_begin = profile_now();
-                        MPI_Allreduce(local_vars,
-                                                  global_vars,
-                                                  2,
-                                                  MPI_DOUBLE,
-                                                  MPI_SUM,
-                                                  MPI_COMM_WORLD);
-                        profile_add(PT_REDUCE, reduce_begin);
-                        if (profile_enabled) profile_shape[5]++;
-
-                        norma = global_vars[1] > 0.0 ? sqrt(global_vars[0] / global_vars[1])
-                                : (global_vars[0] == 0.0 ? 0.0 : INFINITY);
-
-                        if (verbose && process_num == 0)
-                        {
-                                printf("\nk = %d, norma = %.20f\n",
-                                           k, norma);
-                        }
-
-                        if (norma <= precision || !isfinite(norma))
-                        {
-                                terminar = 1;
-                                converged = isfinite(norma) && norma <= precision;
-
-                                phase_begin = profile_now();
-                                MPI_Wait(&halo_request, MPI_STATUS_IGNORE);
-                                profile_add(PT_WAIT, phase_begin);
-
-                                break;
-                        }
-                }
-
-                //----------------------------------------------------------
-                // 4. CALCOLO RIGHE INTERNE
-                //----------------------------------------------------------
-                phase_begin = profile_now();
-                local_n1 = 0.0;
-                local_n2 = 0.0;
-
-                for (int local_i = 0; local_i < local_rows; local_i++)
-                {
-
-                        if (hp->row_is_boundary[local_i])
-                                continue;
-
-                        int global_i = row_start + local_i;
-
-                        double soma = 0.0;
-
-                        for (int idx = row_ptr[local_i];
-                                 idx < row_ptr[local_i + 1];
-                                 idx++)
-                        {
-                                soma += values[idx] * x0[col_idx[idx]];
-                        }
-
-                        x[global_i] =
-                                (b[local_i] - soma) * inv_diag[local_i];
-
-                        double diff = x[global_i] - x0[global_i];
-
-                        local_n1 += diff * diff;
-                        local_n2 += x[global_i] * x[global_i];
-                }
-
-                //----------------------------------------------------------
-                // 5. ATTENDO ALONE
-                //----------------------------------------------------------
-                profile_add(PT_INTERNAL, phase_begin);
-                phase_begin = profile_now();
-                MPI_Wait(&halo_request,
-                                 MPI_STATUS_IGNORE);
-                profile_add(PT_WAIT, phase_begin);
-
-                //----------------------------------------------------------
-                // 6. AGGIORNO VALORI RICEVUTI
-                //----------------------------------------------------------
-                phase_begin = profile_now();
-                for (i = 0; i < hp->n_recv; i++)
-                {
-                        x0[hp->recv_indices[i]] = recv_buf[i];
-                }
-                profile_add(PT_UNPACK, phase_begin);
-                phase_begin = profile_now();
-
-                //----------------------------------------------------------
-                // 7. CALCOLO RIGHE DI BORDO
-                //----------------------------------------------------------
-                for (int local_i = 0; local_i < local_rows; local_i++)
-                {
-
-                        if (!hp->row_is_boundary[local_i])
-                                continue;
-
-                        int global_i = row_start + local_i;
-
-                        double soma = 0.0;
-
-                        for (int idx = row_ptr[local_i];
-                                 idx < row_ptr[local_i + 1];
-                                 idx++)
-                        {
-                                soma += values[idx] * x0[col_idx[idx]];
-                        }
-
-                        x[global_i] =
-                                (b[local_i] - soma) * inv_diag[local_i];
-
-                        double diff = x[global_i] - x0[global_i];
-
-                        local_n1 += diff * diff;
-                        local_n2 += x[global_i] * x[global_i];
-                }
-
-                //----------------------------------------------------------
-                // 8. SALVO PER ALLREDUCE ITERAZIONE SUCCESSIVA
-                //----------------------------------------------------------
-                profile_add(PT_BOUNDARY, phase_begin);
-                local_vars[0] = local_n1;
-                local_vars[1] = local_n2;
-
-                //----------------------------------------------------------
-                // 9. SWAP
-                //----------------------------------------------------------
-                double *tmp = x0;
-                x0 = x;
-                x = tmp;
-
-                k++;
+        /* La riduzione finale controlla l'ultima iterata, anche in modalita' fissa. */
+        double global[2], reduce_begin = profile_now();
+        MPI_Allreduce(sums, global, 2, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
+        profile_add(PT_REDUCE, reduce_begin);
+        if (profile_enabled) profile_shape[5]++;
+        norm = relative_update(global);
+        failed = failed || !isfinite(norm);
+        execution_times[2] = MPI_Wtime() - loop_begin;
+        if (profile_enabled) phase_times[PT_LOOP] = execution_times[2];
+        double *result_vector = rank == 0 ? checked_calloc(m->size, sizeof(double)) : NULL;
+        double begin = profile_now();
+        MPI_Gatherv(old + m->row_start, rows, MPI_DOUBLE, result_vector, counts, displs,
+                    MPI_DOUBLE, 0, MPI_COMM_WORLD);
+        profile_add(PT_GATHER, begin);
+        jacobi_result *result = NULL;
+        if (rank == 0) {
+                result = checked_calloc(1, sizeof(jacobi_result));
+                result->x = result_vector; result->k = k; result->e = norm;
+                result->converged = !failed && norm <= precision;
+                result->numerical_failure = failed;
         }
-
-
-        profile_add(PT_LOOP, loop_begin);
-
-        /* Al limite, controlla anche l’ultimo aggiornamento calcolato. */
-        if (!terminar) {
-                phase_begin = profile_now();
-                MPI_Allreduce(local_vars, global_vars, 2, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
-                profile_add(PT_REDUCE, phase_begin);
-                if (profile_enabled) profile_shape[5]++;
-                norma = global_vars[1] > 0.0 ? sqrt(global_vars[0] / global_vars[1])
-                        : (global_vars[0] == 0.0 ? 0.0 : INFINITY);
-                converged = isfinite(norma) && norma <= precision;
-        }
-        /* Dopo lo swap x0 contiene sempre l’iterata piu’ recente. */
-        double *x_final = x0;
-
-        //--------------------------------------------------------------
-        // MPI_Gatherv assembla la soluzione completa sul processo 0.
-        //--------------------------------------------------------------
-        int *row_counts = NULL, *row_displs = NULL;
-        double *gathered = NULL;
-
-        if (process_num == 0)
-        {
-                row_counts = malloc(process_count * sizeof(int));
-                row_displs = malloc(process_count * sizeof(int));
-                for (int p = 0; p < process_count; p++)
-                {
-                        row_counts[p] = proc_row_start[p + 1] - proc_row_start[p];
-                        row_displs[p] = proc_row_start[p];
-                }
-                gathered = malloc(size * sizeof(double));
-        }
-
-        phase_begin = profile_now();
-        MPI_Gatherv(&x_final[row_start], local_rows, MPI_DOUBLE,
-                                gathered, row_counts, row_displs, MPI_DOUBLE,
-                                0, MPI_COMM_WORLD);
-        profile_add(PT_GATHER, phase_begin);
-
-        jacobi_result *res = NULL;
-        if (process_num == 0)
-        {
-                res = malloc(sizeof(jacobi_result));
-                res->x = gathered;
-                res->e = norma;
-                res->k = k;
-                res->converged = converged;
-                free(row_counts);
-                free(row_displs);
-        }
-
-        free(xa);
-        free(xb);
-        free(send_buf);
-        free(recv_buf);
+        free(xa); free(xb); free(send); free(recv); free(counts); free(displs);
         halo_plan_destroy(hp);
+        execution_times[0] = execution_times[1] + MPI_Wtime() - loop_begin;
+        return result;
+}
 
-        return res;
+/* Controllo fuori dai timer: la matrice locale usa la rappresentazione selezionata. */
+void jacobi_check_residual(matrix_local *m, jacobi_result *result, int rank, int count)
+{
+        (void)count;
+        double *x = rank == 0 ? result->x : checked_calloc(m->size, sizeof(double));
+        MPI_Bcast(x, (int)m->size, MPI_DOUBLE, 0, MPI_COMM_WORLD);
+        int rows = m->row_end - m->row_start + 1;
+        double sums[2] = {0, 0}, global[2];
+        for (int i = 0; i < rows; ++i) {
+                double value = x[m->row_start + i] / m->inv_diag[i];
+                if (m->dense) {
+                        const double *row = m->dense + (size_t)i * m->size;
+                        for (unsigned int j = 0; j < m->size; ++j) value += row[j] * x[j];
+                } else {
+                        for (int k = m->row_ptr[i]; k < m->row_ptr[i + 1]; ++k)
+                                value += m->values[k] * x[m->col_idx[k]];
+                }
+                double diff = value - m->b[i];
+                sums[0] += diff * diff; sums[1] += m->b[i] * m->b[i];
+        }
+        MPI_Reduce(sums, global, 2, MPI_DOUBLE, MPI_SUM, 0, MPI_COMM_WORLD);
+        if (rank == 0) printf("RESIDUAL absolute=%.12g relative=%.12g\n", sqrt(global[0]), relative_update(global));
+        else free(x);
 }
